@@ -69,13 +69,15 @@ def longest_dry_run(daily_mm, dry_mm: float = DRY_MM) -> int:
 
 def weekly_by_year(daily: pd.DataFrame, start_month: int = SEASON_START_MONTH,
                    rainy_mm: float = RAINY_MM, extreme_mm: float = EXTREME_MM,
-                   dry_mm: float | None = None) -> pd.DataFrame:
+                   dry_mm: float | None = None, min_valid_days: int = 0) -> pd.DataFrame:
     """Per (block, year, week) metrics from a daily block-rainfall table.
 
     ``daily`` columns: block, date (datetime), rain_mm (daily total mm).
     ``rainy_mm`` is the (user-configurable) rainy-day threshold; a dry day is
     below ``dry_mm`` (defaults to the same threshold, so rainy/dry are
-    complementary). ``extreme_mm`` stays a fixed heavy-rain marker.
+    complementary). ``extreme_mm`` stays a fixed heavy-rain marker. Weeks with
+    fewer than ``min_valid_days`` days of data get NaN metrics, so a source gap
+    reads as blank rather than as no rain.
     """
     if dry_mm is None:
         dry_mm = rainy_mm
@@ -99,6 +101,9 @@ def weekly_by_year(daily: pd.DataFrame, start_month: int = SEASON_START_MONTH,
             "longest_dry_run": longest_dry_run(vals, dry_mm),
             "total_mm": float(np.nansum(vals)),
         })
+        if len(valid) < min_valid_days:
+            for k in ("rainy_days", "extreme_days", "dry_days", "longest_dry_run", "total_mm"):
+                rows[-1][k] = np.nan
     return pd.DataFrame(rows).sort_values(["block", "year", "week"]).reset_index(drop=True)
 
 

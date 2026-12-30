@@ -43,6 +43,22 @@ SOURCES = {
     "🌧️ IMD gauge grid": {"key": "imd", "res": "rain-gauge gridded, IMD Pune · ~28 km"},
 }
 
+# ---- regions: each has its own baked folder, so only the chosen one is loaded ---
+REGIONS = {
+    "South India": {"dir": "", "levels": ("State", "District", "Block")},
+    "Western India": {"dir": "western_india", "levels": ("State", "District", "Block")},
+    "Bangladesh": {"dir": "bangladesh", "levels": ("Division", "District", "Upazila")},
+}
+
+
+def region_dir(region):
+    return os.path.join(OUT, REGIONS[region]["dir"])
+
+
+def has_data(region):
+    return os.path.exists(os.path.join(region_dir(region), "daily_gsmap.parquet"))
+
+
 # ---- palette + figure builders (shared with the static HTML export) -------
 from rainfall.figures import (  # noqa: E402
     INK, MUTED, LINE, DAYS_RAMP, RAIN_RAMP, PLOT_FONT,
@@ -73,8 +89,8 @@ button[data-baseweb="tab"] {font-size: 1rem; font-weight: 600;}
 
 
 @st.cache_data(show_spinner=False)
-def load_blocks():
-    return gpd.read_file(os.path.join(OUT, "blocks.geojson"))
+def load_blocks(region):
+    return gpd.read_file(os.path.join(region_dir(region), "blocks.geojson"))
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
@@ -87,29 +103,30 @@ def fetch_forecast(lat, lon, rainy_mm):
 
 
 @st.cache_data(show_spinner=False)
-def load_wn3():
+def load_wn3(region):
     """Baked WeatherNext 3 daily block forecast (scripts/wn3_forecast.py), or None."""
-    path = os.path.join(OUT, "forecast_wn3.parquet")
+    path = os.path.join(region_dir(region), "forecast_wn3.parquet")
     return pd.read_parquet(path) if os.path.exists(path) else None
 
 
 @st.cache_data(show_spinner=False)
-def load_daily(key, suffix):
+def load_daily(region, key, suffix):
     """Daily block rainfall table for daily{suffix}_{key}.parquet, or None.
 
     suffix: '' = May–Dec historical, '_current' = current-year (May–present).
     """
-    path = os.path.join(OUT, f"daily{suffix}_{key}.parquet")
+    path = os.path.join(region_dir(region), f"daily{suffix}_{key}.parquet")
     return pd.read_parquet(path) if os.path.exists(path) else None
 
 
 @st.cache_data(show_spinner=False)
-def weekly_hist(key, suffix, start_month, rainy_mm):
+def weekly_hist(region, key, suffix, start_month, rainy_mm):
     """Historical weekly metrics recomputed from daily data at the chosen threshold."""
-    daily = load_daily(key, suffix)
+    daily = load_daily(region, key, suffix)
     if daily is None:
         return None, None, None
-    wby = metrics.weekly_by_year(daily, start_month=start_month, rainy_mm=rainy_mm)
+    wby = metrics.weekly_by_year(daily, start_month=start_month, rainy_mm=rainy_mm,
+                                 min_valid_days=5)
     clim = metrics.climatology(wby)
     agg = clim.groupby("block").agg(
         season_rainy=("mean_rainy_days", "sum"),
@@ -118,20 +135,20 @@ def weekly_hist(key, suffix, start_month, rainy_mm):
 
 
 @st.cache_data(show_spinner=False)
-def weekly_current(key, rainy_mm):
+def weekly_current(region, key, rainy_mm):
     """Current-year (May–present) weekly metrics (single year), or None if not built."""
-    daily = load_daily(key, "_current")
+    daily = load_daily(region, key, "_current")
     if daily is None or daily.empty:
         return None
     return metrics.weekly_by_year(daily, start_month=5, rainy_mm=rainy_mm)
 
 
 @st.cache_data(show_spinner=False)
-def same_period_avg(key, rainy_mm, month, day):
+def same_period_avg(region, key, rainy_mm, month, day):
     """Per-block 10-yr average rainy-days & rainfall over the *same window* each
     historical year: May 1 → (``month``, ``day``). Lets 'this year so far' be read
     against a like-for-like normal. Returns a block-indexed DataFrame or None."""
-    daily = load_daily(key, "")
+    daily = load_daily(region, key, "")
     if daily is None or daily.empty:
         return None
     d = daily[["block", "date", "rain_mm"]].copy()
@@ -153,12 +170,24 @@ def same_period_avg(key, rainy_mm, month, day):
 # --------------------------------------------------------------------------
 st.markdown(CSS, unsafe_allow_html=True)
 
-if not os.path.exists(os.path.join(OUT, "daily_gsmap.parquet")):
+available = [r for r in REGIONS if has_data(r)]
+if not available:
     st.title("🌧️ Rainfall Window Explorer")
     st.warning("Dataset not built yet. Run `python build_dataset.py` first.")
     st.stop()
 
-blocks_geo = load_blocks()
+if "sel_region" not in st.session_state:
+    qp_region = st.query_params.get("region")
+    st.session_state["sel_region"] = qp_region if qp_region in available else available[0]
+
+with st.sidebar:
+    st.markdown("### 🌧️ Rainfall Window")
+    st.caption("May–Dec · 10 yrs + this year")
+    st.divider()
+    region = st.selectbox("Region", available, key="sel_region")
+level_state, level_district, level_block = REGIONS[region]["levels"]
+
+blocks_geo = load_blocks(region)
 block_names = sorted(blocks_geo["block"].dropna().unique())
 info = blocks_geo.set_index("block")[["state", "district"]].to_dict("index")
 
@@ -174,24 +203,23 @@ if pending in info:
     st.session_state["sel_block"] = pending
 
 with st.sidebar:
-    st.markdown("### 🌧️ Rainfall Window")
-    st.caption("May–Dec · 10 yrs + this year")
-    st.divider()
-    st.markdown("**Select a block**")
+    st.markdown(f"**Select a {level_block.lower()}**")
     states = sorted(blocks_geo["state"].dropna().unique())
-    state = st.selectbox("State", states, key="sel_state")
+    if st.session_state.get("sel_state") not in states:
+        st.session_state["sel_state"] = states[0]
+    state = st.selectbox(level_state, states, key="sel_state")
 
     dsub = blocks_geo[blocks_geo["state"] == state]
     districts = sorted(dsub["district"].dropna().unique())
     if st.session_state.get("sel_district") not in districts:
         st.session_state["sel_district"] = districts[0]
-    district = st.selectbox("District", districts, key="sel_district")
+    district = st.selectbox(level_district, districts, key="sel_district")
 
     bsub = dsub[dsub["district"] == district]
     bopts = sorted(bsub["block"].dropna().unique())
     if st.session_state.get("sel_block") not in bopts:
         st.session_state["sel_block"] = bopts[0]
-    block = st.selectbox("Block", bopts, key="sel_block")
+    block = st.selectbox(level_block, bopts, key="sel_block")
 
     st.divider()
     rainy_mm = st.number_input("Rainy-day threshold (mm)", min_value=0.0, max_value=50.0,
@@ -199,16 +227,19 @@ with st.sidebar:
                                help="A day counts as 'rainy' if its rainfall exceeds this. "
                                     "Rainy/dry days recompute live; cumulative rainfall is unaffected.")
 
+st.query_params["region"] = region
 st.query_params["block"] = block
 
 # ---- header + data-source switch ------------------------------------------
 st.title("Rainfall Window Explorer")
-src_label = st.segmented_control("Rainfall source", list(SOURCES),
-                                 default=list(SOURCES)[0], label_visibility="collapsed")
+# IMD's grid stops at India's border, so only offer sources this region has
+src_options = [k for k, v in SOURCES.items() if load_daily(region, v["key"], "") is not None]
+src_label = st.segmented_control("Rainfall source", src_options, default=src_options[0],
+                                 label_visibility="collapsed", key=f"src_{region}")
 if not src_label:
-    src_label = list(SOURCES)[0]
+    src_label = src_options[0]
 src = SOURCES[src_label]
-wby, clim, agg = weekly_hist(src["key"], "", SEASON_SM, rainy_mm)
+wby, clim, agg = weekly_hist(region, src["key"], "", SEASON_SM, rainy_mm)
 blocks = blocks_geo.merge(agg, on="block", how="left")
 
 # year coverage of the historical (May–Dec) record, derived from the data
@@ -221,6 +252,8 @@ st.markdown(
     f"Source: <b>{src_label.split(' ', 1)[1]}</b> ({src['res']}) · "
     f"May–Dec {yr_range} ({n_years} yrs) · rainy day = &gt; {rainy_mm:g} mm</div>",
     unsafe_allow_html=True)
+if wby.loc[wby["block"] == block, "total_mm"].isna().any():
+    st.caption("Blank cells are weeks with fewer than 5 days of data at the source.")
 st.write("")
 
 clim_b = clim[clim["block"] == block].sort_values("week")
@@ -254,13 +287,13 @@ with tab_days:
                     use_container_width=True, config={"displayModeBar": False})
 
 with tab_now:
-    cur = weekly_current(src["key"], rainy_mm)
+    cur = weekly_current(region, src["key"], rainy_mm)
     if cur is None:
         st.info("Current-year (May–present) data isn't built for this source yet. "
                 "Run `python build_dataset.py` to add it.")
     else:
         cb = cur[cur["block"] == block].sort_values("week")
-        dcur = load_daily(src["key"], "_current")
+        dcur = load_daily(region, src["key"], "_current")
         dcb = dcur[dcur["block"] == block]
         cy = int(pd.to_datetime(dcb["date"]).dt.year.max())
         last = pd.to_datetime(dcb["date"]).max()
@@ -270,7 +303,7 @@ with tab_now:
                    "shown against the 10-yr average for the same May 1 → date window.")
         cur_rainy = cb["rainy_days"].sum()
         cur_mm = cb["total_mm"].sum()
-        avg_tbl = same_period_avg(src["key"], rainy_mm, last.month, last.day)
+        avg_tbl = same_period_avg(region, src["key"], rainy_mm, last.month, last.day)
         a = avg_tbl.loc[block] if (avg_tbl is not None and block in avg_tbl.index) else None
         cc1, cc2, cc3 = st.columns(3)
         if a is not None:
@@ -301,7 +334,7 @@ with tab_now:
             use_container_width=True, config={"displayModeBar": False})
 
 with tab_fc:
-    wn3 = load_wn3()
+    wn3 = load_wn3(region)
     w3 = None if wn3 is None else wn3[(wn3["block"] == block) & (wn3["hours"] >= 20)].sort_values("date")
     fc_src = "WeatherNext 2 (live)"
     if w3 is not None and not w3.empty:
@@ -360,11 +393,12 @@ with tab_rain:
                     use_container_width=True, config={"displayModeBar": False})
 
 with tab_map:
-    st.markdown("##### Block map")
+    st.markdown(f"##### {level_block} map · {state}")
     mlabel = st.radio("Colour by", list(MAP_METRICS), horizontal=True, label_visibility="collapsed")
     mcol, munit, mramp = MAP_METRICS[mlabel]
-    st.caption(f"Colour = {mlabel.lower()} · {src_label}. Click a block to select it.")
+    st.caption(f"Colour = {mlabel.lower()} · {src_label}. Click a {level_block.lower()} to select it.")
 
+    blocks = blocks[blocks["state"] == state]  # one state/division keeps the map quick
     vmin, vmax = float(blocks[mcol].min()), float(blocks[mcol].max())
     if vmax - vmin < 1e-9:
         vmax = vmin + 1.0
@@ -379,7 +413,7 @@ with tab_map:
             "color": "#94a3b8", "weight": 0.6, "fillOpacity": 0.8},
         highlight_function=lambda f: {"weight": 2.5, "color": "#0f172a", "fillOpacity": 0.95},
         tooltip=folium.GeoJsonTooltip(fields=["block", "district", "state", mcol],
-                                      aliases=["Block", "District", "State", mlabel], localize=True),
+                                      aliases=[level_block, level_district, level_state, mlabel], localize=True),
     ).add_to(fmap)
     folium.GeoJson(sel.__geo_interface__,
                    style_function=lambda f: {"color": "#dc2626", "weight": 3, "fillOpacity": 0.0}).add_to(fmap)
