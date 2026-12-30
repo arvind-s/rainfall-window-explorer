@@ -81,53 +81,52 @@ def weekly_by_year(daily: pd.DataFrame, start_month: int = SEASON_START_MONTH,
     """
     if dry_mm is None:
         dry_mm = rainy_mm
-    df = daily.copy()
+    # vectorised: a region has 300k+ block-weeks, too many to loop over in Python
+    df = daily[["block", "date", "rain_mm"]].copy()
     df["date"] = pd.to_datetime(df["date"])
     df["year"] = df["date"].dt.year
-    df["week"] = df["date"].apply(lambda t: week_of(t.date(), start_month))
+    starts = pd.to_datetime(pd.DataFrame({"year": df["year"], "month": start_month, "day": 1}))
+    df["week"] = (df["date"].dt.normalize() - starts).dt.days // FULL_WEEK_DAYS + 1
+    keys = ["block", "year", "week"]
+    df = df.sort_values(keys + ["date"], kind="stable").reset_index(drop=True)
 
-    rows = []
-    for (block, year, week), g in df.groupby(["block", "year", "week"], sort=True):
-        vals = g.sort_values("date")["rain_mm"].to_numpy(dtype="float64")
-        valid = vals[~np.isnan(vals)]
-        rows.append({
-            "block": block,
-            "year": year,
-            "week": int(week),
-            "n_days": len(vals),
-            "rainy_days": int((valid > rainy_mm).sum()),
-            "extreme_days": int((valid > extreme_mm).sum()),
-            "dry_days": int((valid < dry_mm).sum()),
-            "longest_dry_run": longest_dry_run(vals, dry_mm),
-            "total_mm": float(np.nansum(vals)),
-        })
-        if len(valid) < min_valid_days:
-            for k in ("rainy_days", "extreme_days", "dry_days", "longest_dry_run", "total_mm"):
-                rows[-1][k] = np.nan
-    return pd.DataFrame(rows).sort_values(["block", "year", "week"]).reset_index(drop=True)
+    v = df["rain_mm"].astype("float64")
+    df["valid"] = v.notna()
+    df["rainy_days"] = v > rainy_mm
+    df["extreme_days"] = v > extreme_mm
+    df["dry_days"] = v < dry_mm
+    df["total_mm"] = v.fillna(0.0)
+    # a dry run restarts at every non-dry (or missing) day within its week
+    broken = (~df["dry_days"]).astype("int64").groupby([df[k] for k in keys]).cumsum()
+    df["run"] = df["dry_days"].astype("int64").groupby([df[k] for k in keys] + [broken]).cumsum()
+
+    g = df.groupby(keys, sort=True)
+    out = g.agg(n_days=("date", "size"), valid=("valid", "sum"),
+                rainy_days=("rainy_days", "sum"), extreme_days=("extreme_days", "sum"),
+                dry_days=("dry_days", "sum"), longest_dry_run=("run", "max"),
+                total_mm=("total_mm", "sum")).reset_index()
+    values = ["rainy_days", "extreme_days", "dry_days", "longest_dry_run", "total_mm"]
+    short = out["valid"] < min_valid_days
+    if short.any():
+        out[values] = out[values].astype("float64")
+        out.loc[short, values] = np.nan
+    return out.drop(columns="valid")
 
 
 def climatology(wby: pd.DataFrame) -> pd.DataFrame:
     """5-year averages per (block, week). Plain descriptive statistics only --
     no scoring or 'suitability' judgement; the raw weekly data speaks for itself.
     """
-    rows = []
-    for (block, week), g in wby.groupby(["block", "week"], sort=True):
-        n_days = int(g["n_days"].max())
-        rows.append({
-            "block": block,
-            "week": int(week),
-            "n_days": n_days,
-            "is_full_week": n_days >= FULL_WEEK_DAYS,
-            "n_years": len(g),
-            "mean_rainy_days": float(g["rainy_days"].mean()),
-            "mean_extreme_days": float(g["extreme_days"].mean()),
-            "mean_dry_days": float(g["dry_days"].mean()),
-            "mean_longest_dry_run": float(g["longest_dry_run"].mean()),
-            "mean_total_mm": float(g["total_mm"].mean()),
-            "std_total_mm": float(g["total_mm"].std(ddof=0)),
-        })
-    return pd.DataFrame(rows).sort_values(["block", "week"]).reset_index(drop=True)
+    g = wby.groupby(["block", "week"], sort=True)
+    out = g.agg(n_days=("n_days", "max"), n_years=("year", "size"),
+                mean_rainy_days=("rainy_days", "mean"),
+                mean_extreme_days=("extreme_days", "mean"),
+                mean_dry_days=("dry_days", "mean"),
+                mean_longest_dry_run=("longest_dry_run", "mean"),
+                mean_total_mm=("total_mm", "mean"))
+    out["std_total_mm"] = g["total_mm"].std(ddof=0)
+    out.insert(1, "is_full_week", out["n_days"] >= FULL_WEEK_DAYS)
+    return out.reset_index()
 
 
 def week_label(week: int, start_month: int = SEASON_START_MONTH,

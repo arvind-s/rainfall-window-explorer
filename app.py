@@ -157,9 +157,9 @@ def same_period_avg(region, key, rainy_mm, month, day):
     # May 1 → (month, day) inclusive, within each year
     keep = (dt.dt.month < month) | ((dt.dt.month == month) & (dt.dt.day <= day))
     d = d[keep]
+    d["rainy"] = d["rain_mm"] > rainy_mm
     per_yr = d.groupby(["block", "yr"]).agg(
-        rainy_days=("rain_mm", lambda s: int((s > rainy_mm).sum())),
-        total_mm=("rain_mm", "sum")).reset_index()
+        rainy_days=("rainy", "sum"), total_mm=("rain_mm", "sum")).reset_index()
     avg = per_yr.groupby("block").agg(
         avg_rainy=("rainy_days", "mean"),
         avg_mm=("total_mm", "mean"),
