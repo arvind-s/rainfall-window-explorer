@@ -85,6 +85,27 @@ Quick validation run (10 days of one year, one source):
 python build_dataset.py --years 2024 --sources imd --max-days 10 --out data/out_test
 ```
 
+### Regions, and GSMaP while the JAXA FTP is down
+
+The app reads one folder per region: `data/out/` (South India),
+`data/out/western_india/` and `data/out/bangladesh/` (GSMaP only; the IMD grid
+has no coverage over most of Bangladesh).
+
+JAXA suspended the GSMaP FTP in December 2026, so GSMaP now comes from the JAXA
+Earth API through `scripts/gsmap_earth_api.py`, which takes the same arguments as
+`build_dataset.py`. To refresh the current year:
+
+```bash
+IN="/path/to/Rainfall_requirement_all_district/input"
+python scripts/gsmap_earth_api.py --only-current                 # South India
+python scripts/gsmap_earth_api.py --only-current --shp "$IN/Western_India.shp" --out data/out/western_india
+python scripts/gsmap_earth_api.py --only-current --shp "$IN/BG_upzilla.shp" --out data/out/bangladesh
+python build_dataset.py --only-current --sources imd             # IMD, South India
+python build_dataset.py --only-current --sources imd --shp "$IN/Western_India.shp" --out data/out/western_india
+```
+
+From January add `--current-year 2026` to keep showing the 2026 season until May.
+
 ## 2. Run the app
 
 ```bash
